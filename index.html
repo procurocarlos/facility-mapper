@@ -66,7 +66,7 @@ body{font-family:var(--sans);background:var(--bg);color:var(--text);font-size:13
 .canvas-area{flex:1;min-width:0;overflow:auto;background:var(--bg);display:flex;align-items:center;justify-content:center;padding:20px}
 .canvas-wrap{position:relative;flex-shrink:0;box-shadow:0 0 0 1px rgba(255,255,255,.04),0 16px 60px rgba(0,0,0,.8)}
 #mapCanvas{display:block;width:min(1000px,calc(100vw - 192px - 200px - 40px));aspect-ratio:1000/800}
-.label-input{position:fixed;width:130px;height:28px;padding:4px 8px;background:rgba(10,10,10,.92);border:1px solid var(--accent);border-radius:4px;color:var(--accent);font-family:var(--sans);font-size:12px;font-weight:600;outline:none;text-align:center;text-transform:uppercase;resize:none;z-index:100;display:none;box-shadow:0 4px 16px rgba(0,0,0,.5)}
+.label-input{position:fixed;width:130px;height:28px;padding:4px 8px;background:rgba(10,10,10,.92);border:1px solid var(--accent);border-radius:4px;color:var(--accent);font-family:var(--sans);font-size:12px;font-weight:600;outline:none;text-align:center;text-transform:uppercase;resize:none;line-height:16px;box-sizing:border-box;overflow:hidden;z-index:100;display:none;box-shadow:0 4px 16px rgba(0,0,0,.5)}
 /* PROPERTIES */
 .props{width:200px;flex-shrink:0;background:var(--surf);border-left:1px solid var(--border);overflow-y:auto;padding:12px}
 .no-sel{display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:160px;text-align:center;color:var(--muted);font-size:11px;gap:8px;padding:12px}
@@ -281,7 +281,7 @@ const S = {
   apiKey:localStorage.getItem('fm_key')||'',
   _nid:1, mx:0, my:0,
   snapLinesX:[], snapLinesY:[],
-  labelDragging:false, labelDragId:null, labelDragStart:null, labelDragOrig:null
+  calloutDragging:false, calloutDragId:null, labelDragging:false, labelDragId:null, labelDragStart:null, labelDragOrig:null
 };
 
 /* ================================================================
@@ -454,6 +454,10 @@ function hitFP(x,y){return S.floorPlan&&!S.fpLocked&&x>=S.fp.x&&x<=S.fp.x+S.fp.w
 /* ================================================================
    HIT TESTING — devices > zones > floor plan (lowest)
 ================================================================ */
+function calloutHandleAt(x,y){
+  const d=S.devices.find(d=>d.id===S.selId&&d.type==='repeater'&&d.callout);
+  return d&&Math.hypot(x-d.calloutX,y-d.calloutY)<=10?d:null;
+}
 function hitAll(x,y){
   for(let i=S.devices.length-1;i>=0;i--) if(hitDev(x,y,S.devices[i])) return S.devices[i].id;
   for(let i=S.zones.length-1;i>=0;i--) if(hitZone(x,y,S.zones[i])) return S.zones[i].id;
@@ -466,7 +470,12 @@ function hitZone(x,y,z){
   return false;
 }
 function hitDev(x,y,d){
-  if(d.type==='repeater'){const bx=d.x-PS/2,by=d.y-PS;return x>=bx&&x<=bx+PS&&y>=by&&y<=by+PS+10;}
+  if(d.type==='repeater'){
+    if(d.callout) return Math.abs(x-d.x)<=PIN.bw/2&&Math.abs(y-d.y)<=PIN.bh/2;
+    const a=pinAngle(d),dx=x-d.x,dy=y-d.y;
+    const lx=dx*Math.cos(a)+dy*Math.sin(a), ly=-dx*Math.sin(a)+dy*Math.cos(a);
+    return lx>=-PIN.bw/2&&lx<=PIN.bw/2&&ly>=-(PIN.bh+PIN.tail)&&ly<=6;
+  }
   if(d.type==='north') return Math.abs(x-d.x)<28&&Math.abs(y-d.y)<32;
   return false;
 }
@@ -663,9 +672,11 @@ function drawLabel(c,text,x,y,z){
   }
 
   // Auto-fit: shrink from baseFontSize down to 7px minimum
+  const lines=String(text).split('\n');
   let fs=baseFontSize;
   c.font=`600 ${fs}px "DM Sans",sans-serif`;
-  while(maxW<Infinity&&c.measureText(text).width>maxW&&fs>7){
+  const widest=()=>Math.max(...lines.map(l=>c.measureText(l).width));
+  while(maxW<Infinity&&widest()>maxW&&fs>7){
     fs--;c.font=`600 ${fs}px "DM Sans",sans-serif`;
   }
 
@@ -675,7 +686,8 @@ function drawLabel(c,text,x,y,z){
   c.fillStyle='#000';
   c.font=`600 ${fs}px "DM Sans",sans-serif`;
   c.textAlign='center';c.textBaseline='middle';
-  c.fillText(text,0,0);
+  const lh=fs*1.2,top=-(lines.length-1)*lh/2;
+  lines.forEach((l,i)=>c.fillText(l,0,top+i*lh));
   c.restore();
 }
 function polyPath(c,pts){c.beginPath();c.moveTo(pts[0].x,pts[0].y);pts.slice(1).forEach(p=>c.lineTo(p.x,p.y));c.closePath();}
@@ -697,20 +709,47 @@ function drawPreview(c){
   }
 }
 
-function drawDevice(c,d,sel){c.save();if(d.type==='repeater') drawPin(c,d.x,d.y,d.label,sel);else if(d.type==='north') drawNorth(c,d.x,d.y,d.dir,sel);c.restore();}
+function drawDevice(c,d,sel){c.save();if(d.type==='repeater') drawPin(c,d,sel);else if(d.type==='north') drawNorth(c,d.x,d.y,d.dir,sel);c.restore();}
 
-function drawPin(c,x,y,label,sel){
+const PIN={bw:40,bh:31,tail:9,r:8};
+const PIN_ANGLE={Down:0,Left:Math.PI/2,Up:Math.PI,Right:-Math.PI/2};
+const PIN_VEC={Down:[0,1],Up:[0,-1],Left:[-1,0],Right:[1,0]};
+function pinAngle(d){return PIN_ANGLE[d.dir||'Down']??0;}
+function calloutPt(d){return d.callout?{x:d.calloutX,y:d.calloutY}:null;}
+function defaultCallout(d){const v=PIN_VEC[d.dir||'Down'];return{x:d.x+v[0]*64,y:d.y+v[1]*64};}
+
+// Dotted leader from pin tip to target point (drawn beneath pins)
+function drawCallout(c,d,sel){
+  const t=calloutPt(d);if(!t) return;
+  c.save();
+  c.strokeStyle='#2C2C2D';c.lineWidth=2;c.lineCap='round';c.setLineDash([0.1,5]);
+  c.beginPath();c.moveTo(d.x,d.y);c.lineTo(t.x,t.y);c.stroke();
+  c.setLineDash([]);
+  c.fillStyle='#2C2C2D';c.beginPath();c.arc(t.x,t.y,4,0,Math.PI*2);c.fill();
+  if(sel){
+    c.strokeStyle='#f7ce62';c.fillStyle='rgba(247,206,98,.25)';c.lineWidth=2;
+    c.beginPath();c.arc(t.x,t.y,9,0,Math.PI*2);c.fill();c.stroke();
+  }
+  c.restore();
+}
+
+function drawPin(c,d,sel){
   // Figma spec: 40×40px total, dark speech-bubble marker, Inter SemiBold 10px white label
-  // Body: 40×31px rounded rect (r=8), tail: 9px centered triangle below body
-  const bw=40,bh=31,tail=9,r=8;
-  const bx=x-bw/2, by=y-bh-tail;
+  // Drawn in local space with tip at origin pointing Down, then rotated per d.dir; label stays upright.
+  const {bw,bh,r}=PIN;
+  const co=!!d.callout;                       // callout pins: plain badge centered on (x,y), no pointer
+  const tail=co?0:PIN.tail;
+  const ang=co?0:pinAngle(d);
+  const bx=-bw/2, by=co?-bh/2:-bh-tail;
+  drawCallout(c,d,sel);
 
   c.save();
+  c.translate(d.x,d.y);c.rotate(ang);
 
-  // Drop shadow (matches Figma: 0px 6.667px 13.333px -3.333px + 0px 3.333px 6.667px -3.333px)
-  c.shadowColor='rgba(16,24,40,0.18)';c.shadowBlur=16;c.shadowOffsetY=7;
+  // Drop shadow (kept vertical in screen space by rotating offset back)
+  c.shadowColor='rgba(16,24,40,0.18)';c.shadowBlur=16;
+  c.shadowOffsetX=7*Math.sin(ang);c.shadowOffsetY=7*Math.cos(ang);
 
-  // Speech-bubble path: rounded rect body + centered triangular tail
   c.fillStyle='#2C2C2D';
   c.beginPath();
   c.moveTo(bx+r,by);
@@ -718,9 +757,11 @@ function drawPin(c,x,y,label,sel){
   c.quadraticCurveTo(bx+bw,by,bx+bw,by+r);
   c.lineTo(bx+bw,by+bh-r);
   c.quadraticCurveTo(bx+bw,by+bh,bx+bw-r,by+bh);
+  if(!co){
   c.lineTo(bx+bw/2+5,by+bh);
   c.lineTo(bx+bw/2,by+bh+tail);   // tip
   c.lineTo(bx+bw/2-5,by+bh);
+  }
   c.lineTo(bx+r,by+bh);
   c.quadraticCurveTo(bx,by+bh,bx,by+bh-r);
   c.lineTo(bx,by+r);
@@ -729,19 +770,20 @@ function drawPin(c,x,y,label,sel){
   c.fill();
   c.shadowColor='transparent';
 
-  // Label — Inter Semi Bold 10px white, centered in body
-  c.fillStyle='#FFFFFF';
-  c.font='600 10px "DM Sans",sans-serif';
-  c.textAlign='center';
-  c.textBaseline='middle';
-  c.fillText(label,x,by+bh/2);
-
-  // Selection ring
   if(sel){
     c.strokeStyle='#f7ce62';c.lineWidth=2;c.setLineDash([4,3]);
     c.strokeRect(bx-4,by-4,bw+8,bh+tail+8);
     c.setLineDash([]);
   }
+  c.restore();
+
+  // Label — upright, at body center
+  const k=co?0:bh/2+tail, lcx=d.x+k*Math.sin(ang), lcy=d.y-k*Math.cos(ang);
+  c.save();
+  c.fillStyle='#FFFFFF';
+  c.font='600 10px "DM Sans",sans-serif';
+  c.textAlign='center';c.textBaseline='middle';
+  c.fillText(d.label||'',lcx,lcy);
   c.restore();
 }
 
@@ -801,6 +843,10 @@ function drawZHandles(c,z){
 ================================================================ */
 canvas.addEventListener('mousedown',e=>{
   const{x,y}=xy(e);const sx=snap(x),sy=snap(y);
+  if(S.tool==='select'||S.tool==='repeater'){
+    const cd=calloutHandleAt(x,y);
+    if(cd){pushHistory();S.calloutDragging=true;S.calloutDragId=cd.id;return;}
+  }
   if(S.tool==='select'){
     // 1. Check fp corner handles
     if(S.selId===FP_ID&&S.floorPlan){
@@ -874,7 +920,7 @@ canvas.addEventListener('mousedown',e=>{
     } else {
       pushHistory();
       const n=S.devices.filter(d=>d.type==='repeater').length;
-      const d={id:newId(),type:'repeater',label:`R${n}`,x:sx,y:sy};
+      const d={id:newId(),type:'repeater',label:`R${n}`,x:sx,y:sy,dir:'Down',callout:false};
       S.devices.push(d);S.selId=d.id;updateProps();
     }
   } else if(S.tool==='north'){
@@ -896,6 +942,10 @@ canvas.addEventListener('mousedown',e=>{
 canvas.addEventListener('mousemove',e=>{
   const{x,y}=xy(e);S.mx=x;S.my=y;
   if(S.drawing){S.drawCur={x:snap(x),y:snap(y)};}
+  else if(S.calloutDragging){
+    const d=getEl(S.calloutDragId);
+    if(d){d.calloutX=Math.round(x);d.calloutY=Math.round(y);}
+  }
   else if(S.labelDragging&&S.labelDragId){
     const el=getEl(S.labelDragId);
     if(el){
@@ -913,7 +963,10 @@ canvas.addEventListener('mousemove',e=>{
         const ocx=o.pts.reduce((s,p)=>s+p.x,0)/o.pts.length,ocy=o.pts.reduce((s,p)=>s+p.y,0)/o.pts.length;
         const ncx=snap(ocx+dx),ncy=snap(ocy+dy);
         el.pts=o.pts.map(p=>({x:p.x+(ncx-ocx),y:p.y+(ncy-ocy)}));
-      } else {el.x=snap(o.x+dx);el.y=snap(o.y+dy);}
+      } else {
+        el.x=snap(o.x+dx);el.y=snap(o.y+dy);
+        if(el.callout&&o.callout){el.calloutX=o.calloutX+(el.x-o.x);el.calloutY=o.calloutY+(el.y-o.y);}
+      }
     }
   } else if(S.resizing){
     const h=S.resizeH,o=S.resizeOrig,sx2=snap(x),sy2=snap(y);
@@ -953,6 +1006,7 @@ canvas.addEventListener('mouseup',()=>{
   }
   S.dragging=false;S.resizing=false;S.resizeH=null;
   S.labelDragging=false;S.labelDragId=null;
+  S.calloutDragging=false;S.calloutDragId=null;
   S.snapLinesX=[];S.snapLinesY=[];
 });
 
@@ -975,6 +1029,7 @@ function closePoly(){
 }
 
 function updateCursor(x,y){
+  if((S.tool==='select'||S.tool==='repeater')&&calloutHandleAt(x,y)){canvas.style.cursor='grab';return;}
   if(S.tool==='select'){
     if(S.selId===FP_ID&&S.floorPlan){const h=fpCornerAt(x,y);if(h){canvas.style.cursor=h.cur;return;}}
     // Label handle cursor
@@ -1004,14 +1059,14 @@ function updateCursor(x,y){
 function startEdit(el){
   labelInput.value=el.label||'';
   const r=canvas.getBoundingClientRect(),sx=r.width/CW,sy=r.height/CH;
-  let cx,cy;
-  if(el.type==='rect'){cx=(el.x+el.w/2)*sx+r.left;cy=(el.y+el.h/2)*sy+r.top;}
-  else{cx=(el.pts.reduce((s,p)=>s+p.x,0)/el.pts.length)*sx+r.left;cy=(el.pts.reduce((s,p)=>s+p.y,0)/el.pts.length)*sy+r.top;}
-  labelInput.style.left=(cx-65)+'px';labelInput.style.top=(cy-14)+'px';
-  labelInput.style.display='block';labelInput.focus();labelInput.select();
-  const done=()=>{el.label=labelInput.value.toUpperCase();labelInput.style.display='none';updateProps();labelInput.removeEventListener('blur',done);labelInput.removeEventListener('keydown',onKey);};
-  const onKey=e=>{if(e.key==='Enter'||e.key==='Escape')done();};
-  labelInput.addEventListener('blur',done);labelInput.addEventListener('keydown',onKey);
+  const lc=zoneLabelCenter(el)||{x:0,y:0};
+  const cx=lc.x*sx+r.left,cy=lc.y*sy+r.top;
+  const fit=()=>{const n=labelInput.value.split('\n').length;labelInput.style.height=(n*16+12)+'px';labelInput.style.top=(cy-(n*16+12)/2)+'px';};
+  labelInput.style.left=(cx-65)+'px';
+  labelInput.style.display='block';fit();labelInput.focus();labelInput.select();
+  const done=()=>{el.label=labelInput.value.toUpperCase();labelInput.style.display='none';updateProps();labelInput.removeEventListener('blur',done);labelInput.removeEventListener('keydown',onKey);labelInput.removeEventListener('input',fit);};
+  const onKey=e=>{if(e.key==='Escape'||(e.key==='Enter'&&!e.shiftKey)){e.preventDefault();done();}};
+  labelInput.addEventListener('blur',done);labelInput.addEventListener('keydown',onKey);labelInput.addEventListener('input',fit);
 }
 
 /* ================================================================
@@ -1064,7 +1119,7 @@ function updateProps(){
     const fs=el.fontSize||12, rot=el.rotation||0;
     p.innerHTML=`
       <div class="prop-title">${el.type==='rect'?'Rectangle':'Polygon'} Zone</div>
-      <div class="prop-row"><label>Label</label><input id="pLabel" class="prop-input" type="text" value="${el.label||''}"></div>
+      <div class="prop-row"><label>Label</label><textarea id="pLabel" class="prop-input" rows="2" style="resize:vertical;line-height:1.3">${el.label||''}</textarea></div>
       <div class="prop-row"><label>Temperature Profile</label>
         <select id="pProfile" class="prop-select">${Object.keys(PROFILES).map(k=>`<option value="${k}"${k===el.profile?' selected':''}>${k}</option>`).join('')}</select>
       </div>
@@ -1098,11 +1153,32 @@ function updateProps(){
     }
     document.getElementById('pDel').onclick=()=>removeEl(el.id);
   } else if(el.type==='repeater'){
+    const dir=el.dir||'Down';
+    const arrows={Up:'↑',Down:'↓',Left:'←',Right:'→'};
+    const on='border-color:var(--accent);color:var(--accent);background:var(--accent-a)';
     p.innerHTML=`
       <div class="prop-title">Repeater Marker</div>
       <div class="prop-row"><label>Label</label><input id="pLabel" class="prop-input" type="text" value="${el.label||''}"></div>
+      ${el.callout?'':`<div class="prop-row"><label>Pointer</label>
+        <div style="display:flex;gap:4px;margin-top:4px">${['Up','Down','Left','Right'].map(k=>`<button class="prop-btn pDir" data-dir="${k}" title="${k}" aria-label="${k}" style="flex:1;margin:0;padding:5px 0;font-size:15px;${dir===k?on:''}">${arrows[k]}</button>`).join('')}</div>
+      </div>`}
+      <div class="prop-row"><label>Callout</label>
+        <div style="display:flex;gap:4px;margin-top:4px">
+          <button id="pCallout" class="prop-btn" title="Dotted callout" aria-label="Callout" style="flex:1;margin:0;padding:5px 0;font-size:15px;${el.callout?on:''}">⋯●</button>
+          ${el.callout?`<button id="pCalloutReset" class="prop-btn" title="Reset target" aria-label="Reset target" style="flex:1;margin:0;padding:5px 0;font-size:15px">↺</button>`:''}
+        </div>
+      </div>
       <button class="prop-del" id="pDel">Delete Repeater</button>`;
     document.getElementById('pLabel').oninput=e=>{el.label=e.target.value.toUpperCase();};
+    p.querySelectorAll('.pDir').forEach(b=>b.onclick=()=>{pushHistory();el.dir=b.dataset.dir;updateProps();});
+    document.getElementById('pCallout').onclick=()=>{
+      pushHistory();
+      if(el.callout){el.callout=false;}
+      else{const t=defaultCallout(el);el.callout=true;el.calloutX=t.x;el.calloutY=t.y;}
+      updateProps();
+    };
+    const rb=document.getElementById('pCalloutReset');
+    if(rb) rb.onclick=()=>{pushHistory();const t=defaultCallout(el);el.calloutX=t.x;el.calloutY=t.y;};
     document.getElementById('pDel').onclick=()=>removeEl(el.id);
   } else if(el.type==='north'){
     p.innerHTML=`
@@ -1317,7 +1393,7 @@ document.getElementById('btnExport').onclick=()=>{
   // Floor plan: respects fpVisible + current fp position/size
   if(S.floorPlan&&S.fpVisible) ec.drawImage(S.floorPlan,S.fp.x,S.fp.y,S.fp.w,S.fp.h);
   if(S.zonesVisible) renderAllZones(ec,S.zones,new Set());
-  S.devices.forEach(d=>{ec.save();if(d.type==='repeater') drawPin(ec,d.x,d.y,d.label,false);else if(d.type==='north') drawNorth(ec,d.x,d.y,d.dir,false);ec.restore();});
+  S.devices.forEach(d=>{ec.save();if(d.type==='repeater') drawPin(ec,d,false);else if(d.type==='north') drawNorth(ec,d.x,d.y,d.dir,false);ec.restore();});
   const a=document.createElement('a');a.href=exp.toDataURL('image/png');a.download=`${S.name.replace(/\s+/g,'_')}_map.png`;a.click();
 };
 
